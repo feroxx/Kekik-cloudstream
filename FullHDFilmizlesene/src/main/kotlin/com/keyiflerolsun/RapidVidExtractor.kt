@@ -22,69 +22,107 @@ open class RapidVid : ExtractorApi() {
         val extRef = referer ?: ""
         val videoReq = app.get(url, referer = extRef).text
 
-        val p8Regex = Regex(
-            """window\._p8\s*=\s*['"]([^'"]+)['"]"""
-        )
-
-        val p8 = p8Regex.find(videoReq)
+        val p8 = Regex("""window\._p8\s*=\s*['"]([^'"]+)['"]""", RegexOption.DOT_MATCHES_ALL)
+            .find(videoReq)
             ?.groupValues
             ?.get(1)
 
-        if (p8.isNullOrBlank()) {
-            println("_p8 bulunamadı")
-            return
-        }
+        if (!p8.isNullOrBlank()) {
+            val decode = decodeP8(p8)
+            val data = JSONObject(decode)
+            val cm = data.optString("cm")
+            val tm = data.optString("tm")
+            val ct = data.optJSONArray("ct")
 
-        val data = decodeP8(p8)
+            if (ct != null) {
+                for (i in 0 until ct.length()) {
+                    val caption = ct.getJSONObject(i)
 
-        val cm = data.optString("cm")
-        val tm = data.optString("tm")
-        val ct = data.optJSONArray("ct")
+                    val url = caption.optString("file")
+                    val lang = caption.optString("label").trim()
 
-        if (ct != null) {
-            for (i in 0 until ct.length()) {
-                val caption = ct.getJSONObject(i)
-
-                val url = caption.optString("file")
-                val lang = caption.optString("label").trim()
-
-                if (url.isNotBlank()) {
-                    subtitleCallback(
-                        newSubtitleFile(
-                            lang = lang,
-                            url = url
+                    if (url.isNotBlank()) {
+                        subtitleCallback(
+                            newSubtitleFile(
+                                lang = lang,
+                                url = url
+                            )
                         )
-                    )
+                    }
                 }
             }
-        }
 
-        if (cm.isNotBlank()) {
-            callback(
-                newExtractorLink(
-                    source = this.name,
-                    name = "Rapidvid - CM",
-                    url = cm,
-                    type = ExtractorLinkType.M3U8
+            if (cm.isNotBlank()) {
+                callback(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "Rapidvid - CM",
+                        url = cm,
+                        type = ExtractorLinkType.M3U8
+                    )
                 )
-            )
-        }
+            }
 
-        if (tm.isNotBlank() && tm != cm) {
+            if (tm.isNotBlank() && tm != cm) {
+                callback(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "Rapidvid - TM",
+                        url = tm,
+                        type = ExtractorLinkType.M3U8
+                    )
+                )
+            }
+        }
+        else{
+            val subtitleRegex = Regex(
+                """"kind"\s*:\s*"captions"\s*,\s*"file"\s*:\s*"([^"]+)"\s*,\s*"label"\s*:\s*"([^"]+)""""
+            )
+            subtitleRegex.findAll(videoReq).forEach { match ->
+                val subtitleUrl = match.groupValues[1]
+                    .replace("\\/", "/")
+
+                val subtitleLanguage = match.groupValues[2]
+                    .replace("\\u0131", "ı")
+                    .replace("\\u0130", "İ")
+                    .replace("\\u00fc", "ü")
+                    .replace("\\u00dc", "Ü")
+                    .replace("\\u00e7", "ç")
+                    .replace("\\u00c7", "Ç")
+                    .replace("\\u00f6", "ö")
+                    .replace("\\u00d6", "Ö")
+                    .replace("\\u015f", "ş")
+                    .replace("\\u015e", "Ş")
+                    .replace("\\u011f", "ğ")
+                    .replace("\\u011e", "Ğ")
+                subtitleCallback(
+                    newSubtitleFile(
+                        lang = subtitleLanguage,
+                        url = subtitleUrl
+                    )
+                )
+            }
+
+            val qv = Regex("""["']file["']\s*:\s*av\(\s*["']([^"']+)["']\s*\)""", RegexOption.DOT_MATCHES_ALL)
+                .find(videoReq)
+                ?.groupValues?.get(1)
+            val videoUrl = decodeP8(qv)
+
             callback(
                 newExtractorLink(
                     source = this.name,
-                    name = "Rapidvid - TM",
-                    url = tm,
+                    name = "Rapidvid",
+                    url = videoUrl,
                     type = ExtractorLinkType.M3U8
                 )
             )
         }
     }
 
-    private fun decodeP8(encoded: String): JSONObject {
+
+    private fun decodeP8(encoded: String?): String {
         // 1. Ters çevir ve Base64 decode et
-        val reversed = encoded.reversed()
+        val reversed = encoded?.reversed()
 
         val firstBytes = Base64.decode(
             reversed,
@@ -115,6 +153,6 @@ open class RapidVid : ExtractorApi() {
 
         val json = String(jsonBytes, Charsets.UTF_8)
 
-        return JSONObject(json)
+        return json
     }
 }
