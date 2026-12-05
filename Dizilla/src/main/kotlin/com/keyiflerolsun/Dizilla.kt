@@ -93,11 +93,13 @@ class Dizilla : MainAPI() {
 
     private fun Element.toMainPageResult(): SearchResponse? {
         val title = this.selectFirst("span.mvk-t")?.text() ?: return null
-        val imgUrl = this.selectFirst("img")?.attr("src") ?: return null
+        val posterUrl = this.selectFirst("img")?.attr("src") ?: return null
         val href = this.selectFirst("a.pcard")?.attr("href") ?: return null
+        val score = this.selectFirst(".ystar b")?.ownText()?.replace("★", "")?.trim()
 
         return newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
-            this.posterUrl = imgUrl
+            this.posterUrl = posterUrl
+            this.score = Score.from10(score)
         }
     }
 
@@ -127,6 +129,11 @@ class Dizilla : MainAPI() {
             ?.text()
             ?.toIntOrNull()
         val description = document.selectFirst("section#hakkinda h2#hk-b + p ")?.text()?.trim()
+        val mainScore = document.select(".dstat")
+            .firstOrNull { it.selectFirst(".dstat-k")?.text() == "IMDb puanı" }
+            ?.selectFirst(".dstat-v")
+            ?.text()
+            ?.trim()
 
         val episodeses = mutableListOf<Episode>()
 
@@ -182,6 +189,7 @@ class Dizilla : MainAPI() {
             this.posterUrl = poster
             this.year = year
             this.plot = description
+            this.score = Score.from10(mainScore)
         }
     }
 
