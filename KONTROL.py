@@ -1,10 +1,26 @@
 # ! Bu araç @keyiflerolsun tarafından | @KekikAkademi için yazılmıştır.
 
-from Kekik.cli    import konsol
+import os
+import re
+import base64
+import json
+from datetime import datetime
 from cloudscraper import CloudScraper
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
-import os, re, base64, json
+
+try:
+    from rich.console import Console
+    konsol = Console()
+except ImportError:
+    class _BasitKonsol:
+        @staticmethod
+        def log(mesaj: str):
+            zaman = datetime.now().strftime("%H:%M:%S")
+            print(f"[{zaman}] {mesaj}")
+
+    konsol = _BasitKonsol()
+
 
 class MainUrlUpdater:
     def __init__(self, base_dir="."):
@@ -51,6 +67,9 @@ class MainUrlUpdater:
             file.truncate()
 
     def _versiyonu_artir(self, build_gradle_yolu):
+        if not os.path.exists(build_gradle_yolu):
+            return None
+
         with open(build_gradle_yolu, "r+", encoding="utf-8") as file:
             icerik = file.read()
             if version_match := re.search(r'version\s*=\s*(\d+)', icerik):
@@ -100,7 +119,10 @@ class MainUrlUpdater:
 
     def guncelle(self):
         for dosya, mainurl in self.mainurl_listesi.items():
-            eklenti_adi = dosya.split("/")[0]
+            if not mainurl:
+                continue
+
+            eklenti_adi = os.path.normpath(dosya).split(os.sep)[0]
 
             print("\n")
             konsol.log(f"[~] Kontrol Ediliyor : {eklenti_adi}")
@@ -117,7 +139,6 @@ class MainUrlUpdater:
                     final_url = self._golgetv_ver()
                     konsol.log(f"[+] Kontrol Edildi   : {mainurl}")
                 except Exception as hata:
-                    konsol.log(f"[!] Kontrol Edilemedi : {mainurl}")
                     konsol.log(f"[!] Kontrol Edilemedi : {mainurl}")
                     konsol.log(f"[!] {type(hata).__name__} : {hata}")
                     continue
@@ -137,7 +158,8 @@ class MainUrlUpdater:
 
             self._mainurl_guncelle(dosya, mainurl, final_url)
 
-            if self._versiyonu_artir(f"{eklenti_adi}/build.gradle.kts"):
+            build_gradle_yolu = os.path.join(eklenti_adi, "build.gradle.kts")
+            if self._versiyonu_artir(build_gradle_yolu):
                 konsol.log(f"[»] {mainurl} -> {final_url}")
 
 
