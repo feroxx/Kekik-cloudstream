@@ -54,9 +54,20 @@ class DiziPal : MainAPI() {
         override fun intercept(chain: Interceptor.Chain): Response {
             val request  = chain.request()
             val response = chain.proceed(request)
-            val doc      = Jsoup.parse(response.peekBody(1024 * 1024).string())
+            val contentType = response.header("Content-Type").orEmpty().lowercase()
+            if (!contentType.contains("text/html") && !contentType.contains("application/xhtml+xml") && response.code !in 403..503) {
+                return response
+            }
 
-            if (doc.html().contains("Just a moment")) {
+            val lower = response.peekBody(512 * 1024).string().lowercase()
+            val challenge = lower.contains("just a moment") ||
+                lower.contains("bir dakika") ||
+                lower.contains("cf-browser-verification") ||
+                lower.contains("checking your browser") ||
+                (response.code in 403..503 && lower.contains("cloudflare"))
+
+            if (challenge) {
+                response.close()
                 return cloudflareKiller.intercept(chain)
             }
 

@@ -83,6 +83,7 @@ class HDFilmCehennemi : MainAPI() {
             val html = response.peekBody(256 * 1024).string()
             val lower = html.lowercase()
             val challengePage = lower.contains("just a moment") ||
+                lower.contains("bir dakika") ||
                 lower.contains("cf-browser-verification") ||
                 lower.contains("checking your browser") ||
                 (response.code in 403..503 && lower.contains("cloudflare"))

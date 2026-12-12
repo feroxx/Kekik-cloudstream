@@ -79,17 +79,23 @@ internal object HdfcSources {
         return if (hostOf(absolute).isEmpty()) null else absolute
     }
 
-    /** Sitenin kendi oynatıcıları: /video/embed/ (Close) ve /rplayer/ (Rapidrame). */
+    /** Sitenin kendi oynatıcıları: /__hdc/c/ veya /video/embed/ (Close) ve /__hdc/r/ veya /rplayer/ (Rapidrame). */
     fun isPlayerUrl(url: String): Boolean {
         val host = hostOf(url)
         val lower = url.lowercase()
         if (host.contains("youtube") || host.contains("youtu.be")) return false
-        return lower.contains("/video/embed/") || lower.contains("/rplayer/") ||
+        return lower.contains("/__hdc/") || lower.contains("/video/embed/") || lower.contains("/rplayer/") ||
             host.contains("closeload") || host.contains("rapidrame") || host.contains("rapidvid")
     }
 
-    fun nameForUrl(url: String): String =
-        if (url.lowercase().contains("/rplayer/") || hostOf(url).contains("rapid")) "Rapidrame" else "Close"
+    fun nameForUrl(url: String): String {
+        val lower = url.lowercase()
+        return if (lower.contains("/rplayer/") || lower.contains("/__hdc/r/") || hostOf(url).contains("rapid")) {
+            "Rapidrame"
+        } else {
+            "Close"
+        }
+    }
 
     private fun queryParam(url: String, key: String): String? =
         Regex("[?&]" + Regex.escape(key) + "=([^&#]+)").find(url)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }

@@ -18,6 +18,26 @@ class DizipalPlayer : ExtractorApi() {
     override val requiresReferer = true
 
     private val cloudflareKiller by lazy { CloudflareKiller() }
+    private val cfInterceptor by lazy {
+        okhttp3.Interceptor { chain ->
+            val response = chain.proceed(chain.request())
+            val contentType = response.header("Content-Type").orEmpty().lowercase()
+            if (!contentType.contains("text/html") && !contentType.contains("application/xhtml+xml") && response.code !in 403..503) {
+                return@Interceptor response
+            }
+            val lower = response.peekBody(512 * 1024).string().lowercase()
+            val challenge = lower.contains("just a moment") ||
+                lower.contains("bir dakika") ||
+                lower.contains("cf-browser-verification") ||
+                lower.contains("checking your browser") ||
+                (response.code in 403..503 && lower.contains("cloudflare"))
+            if (challenge) {
+                response.close()
+                return@Interceptor cloudflareKiller.intercept(chain)
+            }
+            response
+        }
+    }
 
     override suspend fun getUrl(
         url: String,
@@ -25,17 +45,29 @@ class DizipalPlayer : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        val ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        val refOrigin = runCatching {
+            val u = java.net.URI(referer ?: "https://dizipal1603.com/")
+            "${u.scheme}://${u.host}/"
+        }.getOrNull() ?: "https://dizipal1603.com/"
+
         val defaultHeaders = mapOf(
-            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Referer" to (referer ?: "https://dizipal1595.com/"),
-            "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+            "User-Agent" to ua,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8",
+            "Referer" to refOrigin,
+            "Sec-Fetch-Dest" to "iframe",
+            "Sec-Fetch-Mode" to "navigate",
+            "Sec-Fetch-Site" to "cross-site",
+            "Sec-Fetch-Storage-Access" to "active",
+            "Upgrade-Insecure-Requests" to "1"
         )
 
         val response = app.get(
             url,
-            referer = referer,
+            referer = refOrigin,
             headers = defaultHeaders,
-            interceptor = cloudflareKiller
+            interceptor = cfInterceptor
         ).text
 
         val domainRegex = """https?://[^/]+""".toRegex()

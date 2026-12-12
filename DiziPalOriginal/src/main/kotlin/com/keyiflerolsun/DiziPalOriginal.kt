@@ -368,7 +368,7 @@ class DiziPalOriginal : MainAPI() {
             }
         }
 
-        // 2. YEDEK OYNATICI (window.episodesData içindeki iframe_url_encrypted -> /embed/?token=...)
+        // 2. YEDEK OYNATICI (window.episodesData veya iframe#player-iframe / iframe#series-iframe içindeki /embed/?token=...)
         val htmlText = getResponse.text
         val curSeason = Regex("""window\.currentWatchSeason\s*=\s*(\d+)""").find(htmlText)?.groupValues?.get(1)
             ?: Regex("""/(\d+)-sezon/\d+-bolum""").find(data)?.groupValues?.get(1)
@@ -377,56 +377,29 @@ class DiziPalOriginal : MainAPI() {
         val episodesDataJson = Regex("""window\.episodesData\s*=\s*(\{.*?\});\s*window\.""", RegexOption.DOT_MATCHES_ALL)
             .find(htmlText)?.groupValues?.get(1)
 
+        var encPath: String? = null
         if (episodesDataJson != null && curSeason != null && curEpisode != null) {
             try {
                 val epObj = JSONObject(episodesDataJson).optJSONObject(curSeason)?.optJSONObject(curEpisode)
-                val encPath = epObj?.optString("iframe_url_encrypted")?.takeIf { it.isNotBlank() }
+                encPath = epObj?.optString("iframe_url_encrypted")?.takeIf { it.isNotBlank() }
                     ?: epObj?.optString("iframe_url")?.takeIf { it.isNotBlank() }
-                if (!encPath.isNullOrEmpty()) {
-                    val tokenUrl = if (encPath.startsWith("http")) encPath else "${mainUrl.trimEnd('/')}/${encPath.trimStart('/')}"
-                    val tokenHtml = app.get(url = tokenUrl, referer = data, headers = iframeHeaders).text
-                    val chunksMatch = Regex("""var\s+_\s*=\s*\[(.*?)\]""", RegexOption.DOT_MATCHES_ALL).find(tokenHtml)?.groupValues?.get(1)
-                    val playerUrl = if (chunksMatch != null) {
-                        Regex(""""([^"]+)"""").findAll(chunksMatch).mapNotNull { m ->
-                            b64ToBytes(m.groupValues[1])?.toString(Charsets.UTF_8)
-                        }.joinToString("")
-                    } else {
-                        Regex("""<iframe[^>]+src=["']([^"']+)["']""").find(tokenHtml)?.groupValues?.get(1) ?: ""
-                    }
-
-                    if (playerUrl.startsWith("http")) {
-                        val playerResp = app.get(url = playerUrl, referer = "$mainUrl/", headers = iframeHeaders).text
-                        val pOrigin = runCatching {
-                            val u = java.net.URI(playerUrl)
-                            "${u.scheme}://${u.host}"
-                        }.getOrNull() ?: "https://dop.palv2.cfd"
-
-                        val videoSrc = Regex("""var\s+videoSrc\s*=\s*["']([^"']+)["']""").find(playerResp)?.groupValues?.get(1)
-                        if (!videoSrc.isNullOrEmpty()) {
-                            val finalStreamUrl = if (videoSrc.startsWith("http")) videoSrc else "$pOrigin/${videoSrc.trimStart('/')}"
-                            val isDirect = playerResp.contains("var isDirectFile = true")
-                            callback.invoke(
-                                newExtractorLink(
-                                    source = this.name,
-                                    name   = "Dizipal (Yedek)",
-                                    url    = finalStreamUrl,
-                                    type   = if (isDirect) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
-                                ) {
-                                    this.referer = playerUrl
-                                    this.headers = mapOf(
-                                        "User-Agent" to userAgent,
-                                        "Referer"    to playerUrl,
-                                        "Origin"     to pOrigin
-                                    )
-                                    this.quality = Qualities.Unknown.value
-                                }
-                            )
-                            foundAny = true
-                        }
-                    }
-                }
             } catch (e: Exception) {
-                Log.e("DZP", "episodesData embed çözümleme hatası: ${e.message}")
+                Log.e("DZP", "episodesData parse hatası: ${e.message}")
+            }
+        }
+
+        // Film sayfaları (veya episodesData bulunamayan bölümler) için sayfadaki iframe'den /embed/?token=... al
+        if (encPath.isNullOrEmpty()) {
+            val playerFrame = document.selectFirst("iframe#player-iframe, iframe#series-iframe, iframe[data-src*='/embed/'], iframe[src*='/embed/']")
+            val frameSrc = playerFrame?.attr("data-src")?.ifBlank { playerFrame.attr("src") }?.trim()
+            if (!frameSrc.isNullOrEmpty() && !frameSrc.contains("fakeplayer.php", ignoreCase = true)) {
+                encPath = frameSrc
+            }
+        }
+
+        if (!encPath.isNullOrEmpty()) {
+            if (resolveEmbedToken(encPath, data, iframeHeaders, userAgent, subtitleCallback, callback)) {
+                foundAny = true
             }
         }
 
@@ -722,6 +695,86 @@ class DiziPalOriginal : MainAPI() {
         }
 
         return true
+    }
+
+    /** `/embed/?token=...` ara sayfasını çözüp `videoSrc` ve `subtitlesData` çıkarır. */
+    private suspend fun resolveEmbedToken(
+        encPath: String,
+        refererUrl: String,
+        iframeHeaders: Map<String, String>,
+        userAgent: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            val tokenUrl = if (encPath.startsWith("http")) encPath else "${mainUrl.trimEnd('/')}/${encPath.trimStart('/')}"
+            val tokenHtml = app.get(url = tokenUrl, referer = refererUrl, headers = iframeHeaders).text
+            val chunksMatch = Regex("""var\s+_\s*=\s*\[(.*?)\]""", RegexOption.DOT_MATCHES_ALL).find(tokenHtml)?.groupValues?.get(1)
+            val playerUrl = if (chunksMatch != null) {
+                Regex(""""([^"]+)"""").findAll(chunksMatch).mapNotNull { m ->
+                    b64ToBytes(m.groupValues[1])?.toString(Charsets.UTF_8)
+                }.joinToString("")
+            } else {
+                Regex("""<iframe[^>]+src=["']([^"']+)["']""").find(tokenHtml)?.groupValues?.get(1) ?: ""
+            }
+
+            if (!playerUrl.startsWith("http")) return false
+
+            val playerResp = app.get(url = playerUrl, referer = "$mainUrl/", headers = iframeHeaders).text
+            val pOrigin = runCatching {
+                val u = java.net.URI(playerUrl)
+                "${u.scheme}://${u.host}"
+            }.getOrNull() ?: "https://dop.palv2.cfd"
+
+            val playerStreamHeaders = mapOf(
+                "User-Agent" to userAgent,
+                "Referer"    to playerUrl,
+                "Origin"     to pOrigin
+            )
+
+            // Altyazılar (var subtitlesData = [...])
+            val subsMatch = Regex("""var\s+subtitlesData\s*=\s*(\[.*?\]);""", RegexOption.DOT_MATCHES_ALL).find(playerResp)?.groupValues?.get(1)
+            if (!subsMatch.isNullOrBlank()) {
+                runCatching {
+                    val subsArr = org.json.JSONArray(subsMatch)
+                    for (i in 0 until subsArr.length()) {
+                        val subObj = subsArr.optJSONObject(i) ?: continue
+                        val subUrl = subObj.optString("url").takeIf { it.isNotBlank() } ?: continue
+                        val subLabel = subObj.optString("label", "Altyazı").ifBlank { "Altyazı" }
+                        subtitleCallback.invoke(
+                            newSubtitleFile(
+                                lang = subLabel,
+                                url  = fixUrl(subUrl)
+                            ) {
+                                this.headers = playerStreamHeaders
+                            }
+                        )
+                    }
+                }
+            }
+
+            val videoSrc = Regex("""var\s+videoSrc\s*=\s*["']([^"']+)["']""").find(playerResp)?.groupValues?.get(1)
+            if (videoSrc.isNullOrEmpty()) return false
+
+            val finalStreamUrl = if (videoSrc.startsWith("http")) videoSrc else "$pOrigin/${videoSrc.trimStart('/')}"
+            val isDirect = playerResp.contains("var isDirectFile = true")
+            callback.invoke(
+                newExtractorLink(
+                    source = this.name,
+                    name   = "Dizipal (Yedek)",
+                    url    = finalStreamUrl,
+                    type   = if (isDirect) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+                ) {
+                    this.referer = playerUrl
+                    this.headers = playerStreamHeaders
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+            true
+        } catch (e: Exception) {
+            Log.e("DZP", "embed token çözümleme hatası: ${e.message}")
+            false
+        }
     }
 }
 
