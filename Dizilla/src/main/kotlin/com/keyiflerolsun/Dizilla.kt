@@ -53,7 +53,11 @@ class Dizilla : MainAPI() {
             val response = chain.proceed(request)
             val doc = Jsoup.parse(response.peekBody(1024 * 1024).string())
 
-            if (doc.html().contains("verifying")) {
+            if (response.code == 403 || response.code == 503
+                || doc.html().contains("Just a moment")
+                || doc.html().contains("verifying")
+                || doc.selectFirst("meta[name='cloudflare']") != null
+            ) {
                 return cloudflareKiller.intercept(chain)
             }
 
@@ -212,7 +216,8 @@ class Dizilla : MainAPI() {
 
         val script = document.select("script")
             .firstOrNull {
-                it.html().contains("iframe")
+                val h = it.html()
+                h.contains("\"sources\":[") || h.contains("\\\"sources\\\":[") || h.contains("iframe")
             }
             ?.html()
             ?: return false
@@ -235,126 +240,22 @@ class Dizilla : MainAPI() {
         if (sourcesJson.isBlank()) return false
 
         val sources = org.json.JSONArray("[$sourcesJson]")
+        var found = false
 
         for (i in 0 until sources.length()) {
             val source = sources.getJSONObject(i)
 
             val name = source.optString("name")
-            val src = source.optString("src")
-            if (src.isBlank()) continue
+            val rawSrc = source.optString("src")
+            if (rawSrc.isBlank()) continue
+            val src = if (rawSrc.startsWith("//")) "https:$rawSrc" else rawSrc
 
-            val iframeResponse = app.get(
-                src,
-                interceptor = interceptor,
-                headers = mapOf(
-                    "Referer" to response.url,
-                    "User-Agent" to
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-                            "AppleWebKit/537.36 (KHTML, like Gecko) " +
-                            "Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
-                    "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
-                )
-            )
-            val iframeHtml = iframeResponse.text
-            val domainRegex = """https?://[^/]+""".toRegex()
-            val domain = domainRegex.find(iframeResponse.url)?.value ?: "https://four.pichive.online"
-
-            val regex1 = Regex(
-                """window\.NP_CONFIG\s*=\s*(\{.*?\});""",
-                RegexOption.DOT_MATCHES_ALL
-            )
-
-            val regex2 = Regex(
-                """window\.openPlayer\(\s*['"]([^'"]+)['"]""",
-                RegexOption.DOT_MATCHES_ALL
-            )
-
-            val match1 = regex1.find(iframeHtml)?.groupValues?.get(1)
-
-            val match2 = regex2.find(iframeHtml)?.groupValues?.get(1)
-
-
-            if (match1 != null) {
-                val config = org.json.JSONObject(match1)
-                val gateObj = config.optJSONObject("gate")
-                val gateN = gateObj?.optString("n")
-                val gateB = gateObj?.optInt("b", 12) ?: 12
-                val token = if (!gateN.isNullOrEmpty()) {
-                    calculateGateToken(iframeHtml, gateN, gateB)
-                } else {
-                    ""
-                }
-
-                val subtitles = config.optJSONArray("subtitles")
-                if (subtitles != null) {
-                    for (j in 0 until subtitles.length()) {
-                        val subtitle = subtitles.optJSONObject(j) ?: continue
-
-                        val subtitleLang = subtitle.optString("label", "Altyazı")
-                        var subtitleUrl = subtitle.optString("url")
-                        if (subtitleUrl.isBlank()) continue
-                        if (token.isNotEmpty()) {
-                            val sep = if (subtitleUrl.contains("?")) "&" else "?"
-                            subtitleUrl += "${sep}p=$token"
-                        }
-
-                        subtitleCallback.invoke(
-                            newSubtitleFile(
-                                lang = subtitleLang,
-                                url = subtitleUrl
-                            ) {
-                                this.headers = mapOf(
-                                    "Origin" to domain,
-                                    "Referer" to iframeResponse.url,
-                                    "User-Agent" to
-                                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-                                            "AppleWebKit/537.36 (KHTML, like Gecko) " +
-                                            "Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
-                                    "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
-                                )
-                            }
-                        )
-                    }
-                }
-
-                val innerSources = config.optJSONArray("sources") ?: continue
-                for (j in 0 until innerSources.length()) {
-                    val srcObj = innerSources.optJSONObject(j) ?: continue
-                    var apiUrl = srcObj.optString("master")
-                    if (apiUrl.isBlank()) continue
-                    if (token.isNotEmpty()) {
-                        val sep = if (apiUrl.contains("?")) "&" else "?"
-                        apiUrl += "${sep}p=$token"
-                    }
-
-                    callback.invoke(
-                        newExtractorLink(
-                            source = this.name,
-                            name = name,
-                            url = apiUrl,
-                            type = ExtractorLinkType.M3U8
-                        ) {
-                            this.referer = iframeResponse.url
-                            headers = mapOf(
-                                "Origin" to domain,
-                                "Referer" to iframeResponse.url,
-                                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
-                                "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
-                            )
-                        }
-                    )
-                }
-                return true;
-            } else if (match2 != null) {
-                val encodedPlayList = URLEncoder.encode(match2, "UTF-8")
-
-                val apiUrl = "https://pichive.online/source2.php?v=$encodedPlayList"
-
-                val iframeResponse2 = app.get(
-                    apiUrl,
+            try {
+                val iframeResponse = app.get(
+                    src,
                     interceptor = interceptor,
                     headers = mapOf(
-                        "Referer" to iframeResponse.url,
+                        "Referer" to response.url,
                         "User-Agent" to
                                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
                                 "AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -362,36 +263,145 @@ class Dizilla : MainAPI() {
                         "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
                     )
                 )
-                val iframeHtml = iframeResponse2.text
-                val config = org.json.JSONObject(iframeHtml)
-                val file = config
-                    .optJSONArray("playlist")
-                    ?.optJSONObject(0)
-                    ?.optJSONArray("sources")
-                    ?.optJSONObject(0)
-                    ?.optString("file")
-                    .orEmpty()
-                val streamUrl = file.replace("/m.php?v=", "/master.m3u8?v=")
-                callback.invoke(
-                    newExtractorLink(
-                        source = this.name,
-                        name = name,
-                        url = streamUrl,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = iframeResponse.url
+                val iframeHtml = iframeResponse.text
+                val domainRegex = """https?://[^/]+""".toRegex()
+                val domain = domainRegex.find(iframeResponse.url)?.value ?: "https://four.pichive.online"
+
+                val regex1 = Regex(
+                    """window\.NP_CONFIG\s*=\s*(\{.*?\});""",
+                    RegexOption.DOT_MATCHES_ALL
+                )
+
+                val regex2 = Regex(
+                    """window\.openPlayer\(\s*['"]([^'"]+)['"]""",
+                    RegexOption.DOT_MATCHES_ALL
+                )
+
+                val match1 = regex1.find(iframeHtml)?.groupValues?.get(1)
+                val match2 = regex2.find(iframeHtml)?.groupValues?.get(1)
+
+                if (match1 != null) {
+                    val config = org.json.JSONObject(match1)
+                    val gateObj = config.optJSONObject("gate")
+                    val gateN = gateObj?.optString("n")
+                    val gateB = gateObj?.optInt("b", 12) ?: 12
+                    val token = if (!gateN.isNullOrEmpty()) {
+                        calculateGateToken(iframeHtml, gateN, gateB)
+                    } else {
+                        ""
+                    }
+
+                    val subtitles = config.optJSONArray("subtitles")
+                    if (subtitles != null) {
+                        for (j in 0 until subtitles.length()) {
+                            val subtitle = subtitles.optJSONObject(j) ?: continue
+
+                            val subtitleLang = subtitle.optString("label", "Altyazı")
+                            var subtitleUrl = subtitle.optString("url")
+                            if (subtitleUrl.isBlank()) continue
+                            if (token.isNotEmpty()) {
+                                val sep = if (subtitleUrl.contains("?")) "&" else "?"
+                                subtitleUrl += "${sep}p=$token"
+                            }
+
+                            subtitleCallback.invoke(
+                                newSubtitleFile(
+                                    lang = subtitleLang,
+                                    url = subtitleUrl
+                                ) {
+                                    this.headers = mapOf(
+                                        "Origin" to domain,
+                                        "Referer" to iframeResponse.url,
+                                        "User-Agent" to
+                                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                                                "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                                                "Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
+                                        "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    val innerSources = config.optJSONArray("sources") ?: continue
+                    for (j in 0 until innerSources.length()) {
+                        val srcObj = innerSources.optJSONObject(j) ?: continue
+                        var apiUrl = srcObj.optString("master")
+                        if (apiUrl.isBlank()) continue
+                        if (token.isNotEmpty()) {
+                            val sep = if (apiUrl.contains("?")) "&" else "?"
+                            apiUrl += "${sep}p=$token"
+                        }
+
+                        callback.invoke(
+                            newExtractorLink(
+                                source = this.name,
+                                name = name,
+                                url = apiUrl,
+                                type = ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = iframeResponse.url
+                                headers = mapOf(
+                                    "Origin" to domain,
+                                    "Referer" to iframeResponse.url,
+                                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
+                                    "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+                                )
+                            }
+                        )
+                        found = true
+                    }
+                } else if (match2 != null) {
+                    val encodedPlayList = URLEncoder.encode(match2, "UTF-8")
+                    val apiUrl = "$domain/source2.php?v=$encodedPlayList"
+
+                    val iframeResponse2 = app.get(
+                        apiUrl,
+                        interceptor = interceptor,
                         headers = mapOf(
-                            "Origin" to domain,
                             "Referer" to iframeResponse.url,
-                            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
+                            "User-Agent" to
+                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                                    "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                                    "Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
                             "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
                         )
+                    )
+                    val iframeHtml2 = iframeResponse2.text
+                    val config = org.json.JSONObject(iframeHtml2)
+                    val file = config
+                        .optJSONArray("playlist")
+                        ?.optJSONObject(0)
+                        ?.optJSONArray("sources")
+                        ?.optJSONObject(0)
+                        ?.optString("file")
+                        .orEmpty()
+                    if (file.isNotBlank()) {
+                        val streamUrl = file.replace("/m.php?v=", "/master.m3u8?v=")
+                        callback.invoke(
+                            newExtractorLink(
+                                source = this.name,
+                                name = name,
+                                url = streamUrl,
+                                type = ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = iframeResponse.url
+                                headers = mapOf(
+                                    "Origin" to domain,
+                                    "Referer" to iframeResponse.url,
+                                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0",
+                                    "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+                                )
+                            }
+                        )
+                        found = true
                     }
-                )
-                return true;
-            }
+                } else {
+                    com.lagradost.cloudstream3.utils.loadExtractor(src, response.url, subtitleCallback, callback)
+                }
+            } catch (_: Exception) {}
         }
-        return false;
+        return found
     }
 
     private fun calculateGateToken(html: String, gateN: String, gateB: Int): String {

@@ -11,11 +11,16 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.jsoup.Jsoup
+import org.json.JSONObject
+import java.net.URLEncoder
 import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 private const val PRIVATE_AES_KEY = "9bYMCNQiWsXIYFWYAu7EkdsSbmGBTyUI"
+private const val CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 private val jacksonMapper = ObjectMapper()
 
 class SelcukFlix : MainAPI() {
@@ -81,6 +86,48 @@ class SelcukFlix : MainAPI() {
             val root   = jacksonMapper.readTree(script)
             root?.get("props")?.get("pageProps")?.get("secureData")?.asText()
         } catch (_: Exception) { null }
+    }
+
+    private fun extractNextFlightChunks(html: String): List<String> {
+        val chunks = mutableListOf<String>()
+        val doc = Jsoup.parse(html)
+        doc.select("script").forEach { script ->
+            val data = script.data()
+            if (data.contains("self.__next_f.push([1,\"")) {
+                val raw = data.substringAfter("self.__next_f.push([1,\"")
+                    .substringBeforeLast("\"])")
+                val decoded = raw
+                    .replace("\\\"", "\"")
+                    .replace("\\n", "\n")
+                    .replace("\\/", "/")
+                    .replace("\\\\", "\\")
+                chunks.add(decoded)
+            }
+        }
+        return chunks
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim()
+        val out = ByteArray(clean.length / 2)
+        for (i in out.indices) {
+            out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
+    }
+
+    private fun decryptEncPayload(ciphertext: String, ivHex: String, saltHex: String, keyStr: String): String? {
+        return try {
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
+            val spec = PBEKeySpec(keyStr.toCharArray(), hexToBytes(saltHex), 999, 256)
+            val secretKey = SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, IvParameterSpec(hexToBytes(ivHex)))
+            val ctBytes = Base64.decode(ciphertext.replace("\\/", "/"), Base64.DEFAULT)
+            String(cipher.doFinal(ctBytes), Charsets.UTF_8).trim()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun fixPosterUrl(raw: String?): String? {
@@ -221,7 +268,8 @@ class SelcukFlix : MainAPI() {
 
         if (results.isEmpty()) {
             try {
-                val doc = app.get("$mainUrl/arama?q=$query", interceptor = interceptor).document
+                val encodedQ = URLEncoder.encode(query, "UTF-8")
+                val doc = app.get("$mainUrl/arama-yap?s=$encodedQ", interceptor = interceptor).document
                 doc.select("a[href^=/film/], a[href^=/dizi/]").forEach { el ->
                     val href  = fixUrlNull(el.attr("href")) ?: return@forEach
                     if (href == "$mainUrl/film-izle" || href == "$mainUrl/dizi-izle") return@forEach
@@ -312,6 +360,76 @@ class SelcukFlix : MainAPI() {
         poster   = fixPosterUrl(poster)
         bgPoster = fixPosterUrl(bgPoster)
 
+        if (secureDataRaw == null) {
+            val chunks = extractNextFlightChunks(html)
+            val dataChunk = chunks.firstOrNull {
+                it.contains("\"slots\":{") && (it.contains("\"mjTitle\"") || it.contains("\"seasons\":["))
+            }
+            if (dataChunk != null) {
+                try {
+                    val dataStart = dataChunk.indexOf("\"data\":{")
+                    if (dataStart != -1) {
+                        val jsonSub = dataChunk.substring(dataStart + 7)
+                        val node = jacksonMapper.readTree(jsonSub)
+                        if (title.isBlank()) {
+                            title = node.get("title")?.asText()?.takeIf { it.isNotBlank() } ?: title
+                        }
+                        if (poster.isNullOrBlank()) {
+                            poster = fixPosterUrl(
+                                node.get("poster")?.asText()
+                                    ?: node.get("posterUrl")?.asText()
+                                    ?: node.get("img")?.asText()
+                            )
+                        }
+                        if (bgPoster.isNullOrBlank()) {
+                            bgPoster = fixPosterUrl(
+                                node.get("backdrop")?.asText()
+                                    ?: node.get("prerollImage")?.asText()
+                            )
+                        }
+                        val slots = node.get("slots")
+                        if (slots != null) {
+                            if (description.isNullOrBlank()) {
+                                val ov = slots.get("mjOverview")?.asText()
+                                if (!ov.isNullOrBlank() && ov != "Bu dizi için özet henüz eklenmedi.") {
+                                    description = ov
+                                }
+                            }
+                            if (year == null) {
+                                year = slots.get("mjYear")?.asText()?.trim()?.toIntOrNull()
+                            }
+                            if (tags.isNullOrEmpty()) {
+                                val genreArr = slots.get("mjGenres")
+                                if (genreArr != null && genreArr.isArray) {
+                                    tags = genreArr.mapNotNull { it.get("label")?.asText()?.trim()?.takeIf { g -> g.isNotBlank() } }
+                                } else {
+                                    val gt = slots.get("mjGenreText")?.asText()
+                                    if (!gt.isNullOrBlank()) {
+                                        tags = gt.split(",").map { it.trim() }.filter { it.isNotBlank() }
+                                    }
+                                }
+                            }
+                        }
+                        if (isSeries && episodes.isEmpty()) {
+                            node.get("seasons")?.forEach { season ->
+                                val sNum = season.get("no")?.asInt() ?: return@forEach
+                                season.get("episodes")?.forEach { ep ->
+                                    val eNum = ep.get("n")?.asInt() ?: return@forEach
+                                    val epTitle = ep.get("title")?.asText()?.takeIf { it.isNotBlank() } ?: "Bölüm $eNum"
+                                    val epHref = ep.get("href")?.asText()?.takeIf { it.isNotBlank() } ?: return@forEach
+                                    episodes.add(newEpisode(fixUrl(epHref)) {
+                                        this.name = epTitle
+                                        this.season = sNum
+                                        this.episode = eNum
+                                    })
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
         if (isSeries && episodes.isEmpty()) {
             Jsoup.parse(html).select("a[href*=/sezon]").forEach { link ->
                 val epUrl  = fixUrlNull(link.attr("href")) ?: return@forEach
@@ -354,48 +472,331 @@ class SelcukFlix : MainAPI() {
         subtitleCallback : (SubtitleFile) -> Unit,
         callback         : (ExtractorLink) -> Unit
     ): Boolean {
-        val html = app.get(data, interceptor = interceptor).text
+        val html = app.get(
+            data,
+            interceptor = interceptor,
+            headers = mapOf("User-Agent" to CHROME_UA, "Referer" to mainUrl)
+        ).text
 
-        val secureDataRaw = extractSecureData(html) ?: return false
-        val jsonText      = decodeSecureData(secureDataRaw) ?: return false
-        val json: JsonNode = try { jacksonMapper.readTree(jsonText) } catch (_: Exception) { return false }
-        val related: JsonNode = json.get("RelatedResults") ?: return false
+        // 1) Legacy __NEXT_DATA__ secureData path
+        val secureDataRaw = extractSecureData(html)
+        if (secureDataRaw != null) {
+            val jsonText = decodeSecureData(secureDataRaw)
+            if (jsonText != null) {
+                val json: JsonNode? = try { jacksonMapper.readTree(jsonText) } catch (_: Exception) { null }
+                val related: JsonNode? = json?.get("RelatedResults")
+                if (related != null) {
+                    val sourceContent: String? = if (data.contains("/dizi/") || data.contains("/bolum-")) {
+                        related.get("getEpisodeSources")
+                            ?.get("result")
+                            ?.get(0)
+                            ?.get("source_content")
+                            ?.asText()
+                    } else {
+                        var content: String? = null
+                        val firstPartId = related.get("getMoviePartsById")
+                            ?.get("result")?.get(0)?.get("id")?.asInt()
+                        if (firstPartId != null) {
+                            content = related.get("getMoviePartSourcesById_$firstPartId")
+                                ?.get("result")?.get(0)?.get("source_content")?.asText()
+                        }
+                        if (content.isNullOrBlank()) {
+                            content = related.get("getMoviePartSourcesById")
+                                ?.get("result")?.get(0)?.get("source_content")?.asText()
+                        }
+                        content
+                    }
 
-        val sourceContent: String? = if (data.contains("/dizi/") || data.contains("/bolum-")) {
-            related.get("getEpisodeSources")
-                ?.get("result")
-                ?.get(0)
-                ?.get("source_content")
-                ?.asText()
-        } else {
-            var content: String? = null
-
-            val firstPartId = related.get("getMoviePartsById")
-                ?.get("result")?.get(0)?.get("id")?.asInt()
-
-            if (firstPartId != null) {
-                content = related.get("getMoviePartSourcesById_$firstPartId")
-                    ?.get("result")?.get(0)?.get("source_content")?.asText()
+                    if (!sourceContent.isNullOrBlank()) {
+                        val iframeUrl = Jsoup.parse(sourceContent).selectFirst("iframe")?.attr("src")
+                        val fixed = fixUrlNull(iframeUrl)
+                        if (fixed != null && resolveIframeUrl(fixed, data, "SelcukFlix", subtitleCallback, callback)) {
+                            return true
+                        }
+                    }
+                }
             }
-            if (content.isNullOrBlank()) {
-                content = related.get("getMoviePartSourcesById")
-                    ?.get("result")?.get(0)?.get("source_content")?.asText()
-            }
-            content
         }
 
-        if (sourceContent.isNullOrBlank()) return false
+        // 2) Next.js App Router (__next_f) encrypted payload path
+        var found = false
+        val visitedPageUrls = mutableSetOf(data)
+        if (extractEncryptedIframeFromHtml(html, data, subtitleCallback, callback)) {
+            found = true
+        }
 
-        val iframeEl  = Jsoup.parse(sourceContent).selectFirst("iframe")
-        val iframeUrl = iframeEl?.attr("src") ?: return false
-        var finalUrl  = fixUrlNull(iframeUrl) ?: return false
+        // Also check alternate language / source pages listed in "sources":[...]
+        val chunks = extractNextFlightChunks(html)
+        val srcChunk = chunks.firstOrNull { it.contains("\"sources\":[") }
+        if (srcChunk != null) {
+            try {
+                val srcArrStr = "[" + srcChunk.substringAfter("\"sources\":[").substringBefore("]") + "]"
+                val srcArr = jacksonMapper.readTree(srcArrStr)
+                if (srcArr.isArray) {
+                    for (item in srcArr) {
+                        val href = item.get("href")?.asText()?.takeIf { it.isNotBlank() } ?: continue
+                        val label = item.get("label")?.asText()?.takeIf { it.isNotBlank() } ?: this.name
+                        val isActive = item.get("on")?.asBoolean() ?: false
+                        val fullHref = fixUrl(href)
+                        if (isActive || !visitedPageUrls.add(fullHref)) continue
+                        try {
+                            val altHtml = app.get(
+                                fullHref,
+                                interceptor = interceptor,
+                                headers = mapOf("User-Agent" to CHROME_UA, "Referer" to data)
+                            ).text
+                            if (extractEncryptedIframeFromHtml(altHtml, fullHref, subtitleCallback, callback, label)) {
+                                found = true
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {}
+        }
 
-        finalUrl = finalUrl
+        return found
+    }
+
+    private suspend fun extractEncryptedIframeFromHtml(
+        html: String,
+        refererUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        sourceLabel: String = this.name
+    ): Boolean {
+        val encRegex = Regex(
+            """"enc"\s*:\s*\{\s*"ciphertext"\s*:\s*"([^"]+)"\s*,\s*"iv"\s*:\s*"([^"]+)"\s*,\s*"salt"\s*:\s*"([^"]+)"\s*\}\s*,\s*"k"\s*:\s*"([^"]+)""""
+        )
+        for (chunk in extractNextFlightChunks(html)) {
+            val match = encRegex.find(chunk) ?: continue
+            val (ciphertext, iv, salt, k) = match.destructured
+            val decryptedUrl = decryptEncPayload(ciphertext, iv, salt, k) ?: continue
+            val finalUrl = fixUrlNull(decryptedUrl) ?: continue
+            if (resolveIframeUrl(finalUrl, refererUrl, sourceLabel, subtitleCallback, callback)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun resolveIframeUrl(
+        rawUrl: String,
+        refererUrl: String,
+        sourceLabel: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val finalUrl = rawUrl
             .replace("sn.dplayer74.site", "sn.hotlinger.com")
             .replace("sn.dplayer82.site", "sn.hotlinger.com")
             .replace("sn.dplayer.site",   "sn.hotlinger.com")
 
-        loadExtractor(finalUrl, data, subtitleCallback, callback)
+        try {
+            val iframeResp = app.get(
+                finalUrl,
+                interceptor = interceptor,
+                headers = mapOf(
+                    "Referer" to refererUrl,
+                    "User-Agent" to CHROME_UA,
+                    "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+                )
+            )
+            val iframeHtml = iframeResp.text
+            val domain = Regex("""https?://[^/]+""").find(iframeResp.url)?.value ?: "https://four.pichive.online"
+
+            val npConfigStr = Regex("""window\.NP_CONFIG\s*=\s*(\{.*?\});""", RegexOption.DOT_MATCHES_ALL)
+                .find(iframeHtml)?.groupValues?.get(1)
+            if (npConfigStr != null) {
+                val config = JSONObject(npConfigStr)
+                val gateObj = config.optJSONObject("gate")
+                val gateN = gateObj?.optString("n")
+                val gateB = gateObj?.optInt("b", 12) ?: 12
+                val token = if (!gateN.isNullOrEmpty()) calculateGateToken(iframeHtml, gateN, gateB) else ""
+
+                val subtitles = config.optJSONArray("subtitles")
+                if (subtitles != null) {
+                    for (j in 0 until subtitles.length()) {
+                        val sub = subtitles.optJSONObject(j) ?: continue
+                        val subLang = sub.optString("label", "Altyazı")
+                        var subUrl = sub.optString("url")
+                        if (subUrl.isBlank()) continue
+                        if (token.isNotEmpty()) {
+                            val sep = if (subUrl.contains("?")) "&" else "?"
+                            subUrl += "${sep}p=$token"
+                        }
+                        subtitleCallback.invoke(
+                            newSubtitleFile(lang = subLang, url = subUrl) {
+                                this.headers = mapOf(
+                                    "Origin" to domain,
+                                    "Referer" to iframeResp.url,
+                                    "User-Agent" to CHROME_UA,
+                                    "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+                                )
+                            }
+                        )
+                    }
+                }
+
+                val innerSources = config.optJSONArray("sources")
+                var added = false
+                if (innerSources != null) {
+                    for (j in 0 until innerSources.length()) {
+                        val srcObj = innerSources.optJSONObject(j) ?: continue
+                        var apiUrl = srcObj.optString("master")
+                        if (apiUrl.isBlank()) continue
+                        if (token.isNotEmpty()) {
+                            val sep = if (apiUrl.contains("?")) "&" else "?"
+                            apiUrl += "${sep}p=$token"
+                        }
+                        callback.invoke(
+                            newExtractorLink(
+                                source = this.name,
+                                name = sourceLabel,
+                                url = apiUrl,
+                                type = ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = iframeResp.url
+                                headers = mapOf(
+                                    "Origin" to domain,
+                                    "Referer" to iframeResp.url,
+                                    "User-Agent" to CHROME_UA,
+                                    "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+                                )
+                            }
+                        )
+                        added = true
+                    }
+                }
+                if (added) return true
+            }
+
+            val openPlayerId = Regex("""window\.openPlayer\(\s*['"]([^'"]+)['"]""", RegexOption.DOT_MATCHES_ALL)
+                .find(iframeHtml)?.groupValues?.get(1)
+            if (openPlayerId != null) {
+                val apiUrl = "$domain/source2.php?v=${URLEncoder.encode(openPlayerId, "UTF-8")}"
+                val resp2 = app.get(
+                    apiUrl,
+                    interceptor = interceptor,
+                    headers = mapOf(
+                        "Referer" to iframeResp.url,
+                        "User-Agent" to CHROME_UA,
+                        "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+                    )
+                ).text
+                val file = JSONObject(resp2)
+                    .optJSONArray("playlist")?.optJSONObject(0)
+                    ?.optJSONArray("sources")?.optJSONObject(0)
+                    ?.optString("file").orEmpty()
+                if (file.isNotBlank()) {
+                    val streamUrl = file.replace("/m.php?v=", "/master.m3u8?v=")
+                    callback.invoke(
+                        newExtractorLink(
+                            source = this.name,
+                            name = sourceLabel,
+                            url = streamUrl,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = iframeResp.url
+                            headers = mapOf(
+                                "Origin" to domain,
+                                "Referer" to iframeResp.url,
+                                "User-Agent" to CHROME_UA,
+                                "Accept-Language" to "tr-TR,tr;q=0.9,en;q=0.8"
+                            )
+                        }
+                    )
+                    return true
+                }
+            }
+        } catch (_: Exception) {}
+
+        loadExtractor(finalUrl, refererUrl, subtitleCallback, callback)
         return true
+    }
+
+    private fun calculateGateToken(html: String, gateN: String, gateB: Int): String {
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            val gateMatch = Regex(
+                """window\.NP_GATE\s*=\s*function\s*\(([^)]+)\)\s*\{(.*?)\};""",
+                RegexOption.DOT_MATCHES_ALL
+            ).find(html)
+
+            var radix = 10
+            var wordIdx = 0
+            var mask: Int? = null
+            var shift = 32 - gateB
+            var prefix = "$gateN:"
+            var suffix = ""
+
+            if (gateMatch != null) {
+                val params = gateMatch.groupValues[1].split(",").map { it.trim() }
+                val pN = params.getOrNull(0) ?: "_ri"
+                val pHash = params.getOrNull(1) ?: "_mor"
+                val body = gateMatch.groupValues[2]
+
+                val saltMatch = Regex("""var\s+([A-Za-z0-9_$]+)\s*=\s*String\.fromCharCode\(([\d,\s]+)\)""").find(body)
+                val saltVar = saltMatch?.groupValues?.get(1) ?: ""
+                val saltVal = saltMatch?.groupValues?.get(2)?.split(",")
+                    ?.mapNotNull { it.trim().toIntOrNull()?.toChar() }
+                    ?.joinToString("") ?: ""
+
+                val radixMatch = Regex("""var\s+([A-Za-z0-9_$]+)\s*=\s*[A-Za-z0-9_$]+\.toString\((\d+)\)""").find(body)
+                val nonceVar = radixMatch?.groupValues?.get(1) ?: ""
+                radix = radixMatch?.groupValues?.get(2)?.toIntOrNull() ?: 10
+
+                val callMatch = Regex(Regex.escape(pHash) + """\(([^)]+)\)\[(\d+)\]""").find(body)
+                val exprStr = callMatch?.groupValues?.get(1) ?: "$pN+$saltVar+$nonceVar+$saltVar"
+                wordIdx = callMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
+
+                mask = Regex("""\]\s*&\s*(\d+)\s*\)\s*===\s*0""").find(body)?.groupValues?.get(1)?.toIntOrNull()
+                val shiftMatch = Regex("""\]\s*>>>\s*(\d+)\s*\)\s*===\s*0""").find(body)?.groupValues?.get(1)?.toIntOrNull()
+                if (shiftMatch != null) shift = shiftMatch
+
+                val parts = exprStr.split("+").map { it.trim() }
+                val preBuilder = StringBuilder()
+                val sufBuilder = StringBuilder()
+                var seenNonce = false
+                for (p in parts) {
+                    if (p == nonceVar && nonceVar.isNotEmpty()) {
+                        seenNonce = true
+                        continue
+                    }
+                    val resolved = when {
+                        p == pN -> gateN
+                        p == saltVar && saltVar.isNotEmpty() -> saltVal
+                        (p.startsWith("'") && p.endsWith("'")) || (p.startsWith("\"") && p.endsWith("\"")) -> p.substring(1, p.length - 1)
+                        else -> ""
+                    }
+                    if (!seenNonce) preBuilder.append(resolved) else sufBuilder.append(resolved)
+                }
+                if (seenNonce) {
+                    prefix = preBuilder.toString()
+                    suffix = sufBuilder.toString()
+                }
+            }
+
+            val prefixBytes = prefix.toByteArray(Charsets.UTF_8)
+            val suffixBytes = suffix.toByteArray(Charsets.UTF_8)
+            val byteOffset = (wordIdx.coerceIn(0, 7)) * 4
+
+            for (i in 0 until 10_000_000) {
+                val nonce = i.toString(radix)
+                md.reset()
+                md.update(prefixBytes)
+                md.update(nonce.toByteArray(Charsets.UTF_8))
+                if (suffixBytes.isNotEmpty()) md.update(suffixBytes)
+                val digest = md.digest()
+                val word = ((digest[byteOffset].toInt() and 0xFF) shl 24) or
+                        ((digest[byteOffset + 1].toInt() and 0xFF) shl 16) or
+                        ((digest[byteOffset + 2].toInt() and 0xFF) shl 8) or
+                        (digest[byteOffset + 3].toInt() and 0xFF)
+                val matched = if (mask != null) (word and mask) == 0 else (word ushr shift) == 0
+                if (matched) return nonce
+            }
+            ""
+        } catch (_: Exception) {
+            ""
+        }
     }
 }
