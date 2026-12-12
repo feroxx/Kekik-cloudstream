@@ -54,13 +54,6 @@ class HDFilmCehennemi : MainAPI() {
     private val domainCandidates      = listOf(
         "https://www.hdfilmcehennemi.nl",
         "https://hdfilmcehennemi.nl",
-        "https://www.hdfilmcehennemi.la",
-        "https://hdfilmcehennemi.la",
-        "https://www.hdfilmcehennemi.com",
-        "https://www.hdfilmcehennemi.com.tr",
-        "https://www.hdfilmcehennemi.biz",
-        "https://hdfilmcehennemi.biz",
-        "https://hdfilmcehennemi7.com",
     )
     private var domainResolved        = false
     override var name                 = "HDFilmCehennemi"
