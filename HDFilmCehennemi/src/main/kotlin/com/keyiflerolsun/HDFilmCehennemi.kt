@@ -50,9 +50,9 @@ class HDFilmCehennemi : MainAPI() {
     // ! varsayılan sayfası, hdfilmcehennemi7.com satışta. Eklentinin ayrıştırıcısıyla
     // ! uyumlu canlı site .nl (images/list/poster). Yedekler sırayla denenir; cPanel,
     // ! satış sayfası ve WordPress klonu sabitlenmez.
-    override var mainUrl              = "https://www.hdfilmcehennemi.ws"
+    override var mainUrl              = "https://www.hdfilmcehennemi.is"
     private val domainCandidates      = listOf(
-        "https://www.hdfilmcehennemi.ws",
+        "https://www.hdfilmcehennemi.is",
         "https://hdfilmcehennemi.nl",
     )
     private var domainResolved        = false
