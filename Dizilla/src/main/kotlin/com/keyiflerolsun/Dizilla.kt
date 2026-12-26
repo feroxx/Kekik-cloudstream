@@ -31,7 +31,7 @@ import java.net.URLEncoder
 
 
 class Dizilla : MainAPI() {
-    override var mainUrl = "https://dizilla.la"
+    override var mainUrl = "https://dizilla.so"
     override var name = "Dizilla"
     override val hasMainPage = true
     override var lang = "tr"
